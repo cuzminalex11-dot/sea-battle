@@ -238,6 +238,10 @@ class Game:
         self.winner: Player | None = None
         self.shot_count = 0     # статистика — пригодится для отчёта
         self.shots = [0, 0]
+        self.last_result = None    # результат последнего выстрела — читает GUI
+        self.last_shooter = None   # кто стрелял (индекс игрока)
+        self.last_shot = None      # куда стрелял, (x, y)
+
 
     def _opponent_index(self) -> int:
         return 1 - self.current
@@ -258,6 +262,11 @@ class Game:
 
         # 2. Поле противника обрабатывает выстрел.
         result = enemy_board.receive_shot(x, y)
+
+        # Запоминаем детали хода для интерфейса (в консоли не мешает).
+        self.last_result = result
+        self.last_shooter = self.current
+        self.last_shot = (x, y)
 
         # 3. Все узнают, что произошло.
         shooter.on_result(x, y, result)

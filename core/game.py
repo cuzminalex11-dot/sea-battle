@@ -102,21 +102,53 @@ class BotPlayer(Player):
         # Бот добивает их в первую очередь.
         self.wounded: list[tuple[int, int]] = []
 
+        # План охоты строится ОДИН раз за игру: выбор цвета — монеткой,
+        # порядок клеток внутри цвета — случайный перемешиванием.
+        self._build_hunt_plan()
+
+    def _build_hunt_plan(self) -> None:
+        """
+        Готовит порядок охоты на всю партию: сначала все клетки одного
+        цвета шахматной доски, потом второго. Цвет выбирается монеткой.
+        """
+        even_cells = []   # (x + y) чётное
+        odd_cells = []    # (x + y) нечётное
+        for y in range(self.size):
+            for x in range(self.size):
+                if (x + y) % 2 == 0:
+                    even_cells.append((x, y))
+                else:
+                    odd_cells.append((x, y))
+
+        if self.rng.random() < 0.5:
+            first, second = even_cells, odd_cells
+        else:
+            first, second = odd_cells, even_cells
+
+        # Перемешиваем каждый цвет — порядок внутри цвета случайный,
+        # но фиксированный на всю партию.
+        self.rng.shuffle(first)
+        self.rng.shuffle(second)
+
+        self._hunt_plan = first + second
+
+
     def get_shot(self) -> tuple[int, int]:
-        # 1. Режим добивания: ищем нестрелянного соседа раненой клетки.
+        # 1. Режим добивания: нестрелянный сосед раненой клетки.
         for wx, wy in self.wounded:
             for nx, ny in self._neighbors(wx, wy):
                 if not self.shots[ny][nx]:
                     return nx, ny
 
-        # 2. Обычный режим: случайная нестрелянная клетка.
-        candidates = [
-            (x, y)
-            for y in range(self.size)
-            for x in range(self.size)
-            if not self.shots[y][x]
-        ]
-        return self.rng.choice(candidates)
+        # 2. Охота по заранее построенному плану.
+        # Пропускаем клетки, обстрелянные в режиме добивания или
+        # вокруг потопленных кораблей — они уже не нужны.
+        while self._hunt_plan:
+            x, y = self._hunt_plan.pop()
+            if not self.shots[y][x]:
+                return x, y
+
+        raise RuntimeError("Боту негде стрелять: все клетки уже обстреляны")
 
     def on_result(self, x: int, y: int, result: dict) -> None:
         self.shots[y][x] = True  # сюда стреляли, второй раз не пойдём

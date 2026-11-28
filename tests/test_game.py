@@ -7,7 +7,7 @@ def show(board):
         print(" ".join(row))
 
 wins = {0: 0, 1: 0}
-for i in range(50):
+for i in range(10):
     boards = [Board(), Board()]
     for b in boards:
         b.place_fleet_randomly()

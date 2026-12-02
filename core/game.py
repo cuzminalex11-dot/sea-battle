@@ -82,35 +82,31 @@ class HumanPlayer(Player):
 
 class BotPlayer(Player):
     """
-    Игрок-бот со стратегией «охотник-добиватель».
+    Бот «охотник-добиватель» с памятью направления.
 
-    Пока ничего не подбито — стреляет по случайной нестрелянной клетке.
-    Как только есть попадание — целится в соседние клетки, чтобы
-    добить раненый корабль.
+    Охота: шахматный порядок, цвет выбирается монеткой один раз за партию.
+    Добивание: пока у раненого корабля одна пробоина — пробуем случайного
+    из нестрелянных соседей; как только две — направление известно,
+    стреляем только по концам линии.
     """
 
     def __init__(self, name: str = "Bot", rng: random.Random | None = None):
         self.name = name
         self.rng = rng if rng is not None else random
         self.size = 10
-
-        # Карта выстрелов по полю противника: False — не стреляли,
-        # True — стреляли.
         self.shots = [[False] * self.size for _ in range(self.size)]
 
-        # Клетки, где было попадание, но корабль ещё не потоплен.
-        # Бот добивает их в первую очередь.
-        self.wounded: list[tuple[int, int]] = []
+        # Раненые корабли: список ГРУПП клеток. Каждая группа — один
+        # раненый корабль. Обычно группа в списке одна, но если правила
+        # «один выстрел на ход», раненых кораблей может быть несколько.
+        self.wounded_ships: list[list[tuple[int, int]]] = []
 
-        # План охоты строится ОДИН раз за игру: выбор цвета — монеткой,
-        # порядок клеток внутри цвета — случайный перемешиванием.
+        # План охоты строится один раз на всю партию.
         self._build_hunt_plan()
 
     def _build_hunt_plan(self) -> None:
-        """
-        Готовит порядок охоты на всю партию: сначала все клетки одного
-        цвета шахматной доски, потом второго. Цвет выбирается монеткой.
-        """
+        """Порядок охоты на всю партию: сначала один цвет шахматной доски,
+        потом второй. Цвет — монеткой, порядок внутри цвета — перемешиванием."""
         even_cells = []   # (x + y) чётное
         odd_cells = []    # (x + y) нечётное
         for y in range(self.size):
@@ -125,24 +121,20 @@ class BotPlayer(Player):
         else:
             first, second = odd_cells, even_cells
 
-        # Перемешиваем каждый цвет — порядок внутри цвета случайный,
-        # но фиксированный на всю партию.
         self.rng.shuffle(first)
         self.rng.shuffle(second)
 
+        # Второй цвет — не страховка, а обязательная часть плана:
+        # однопалубники могут целиком лежать на «чужом» цвете.
         self._hunt_plan = first + second
 
-
     def get_shot(self) -> tuple[int, int]:
-        # 1. Режим добивания: нестрелянный сосед раненой клетки.
-        for wx, wy in self.wounded:
-            for nx, ny in self._neighbors(wx, wy):
-                if not self.shots[ny][nx]:
-                    return nx, ny
+        # 1. Добивание: есть раненые корабли — стреляем в них.
+        shot = self._finish_shot()
+        if shot is not None:
+            return shot
 
         # 2. Охота по заранее построенному плану.
-        # Пропускаем клетки, обстрелянные в режиме добивания или
-        # вокруг потопленных кораблей — они уже не нужны.
         while self._hunt_plan:
             x, y = self._hunt_plan.pop()
             if not self.shots[y][x]:
@@ -150,32 +142,98 @@ class BotPlayer(Player):
 
         raise RuntimeError("Боту негде стрелять: все клетки уже обстреляны")
 
+    def _finish_shot(self) -> tuple[int, int] | None:
+        """Выбор выстрела для добивания раненых кораблей.
+        None — добивать нечего (или нечем)."""
+        for group in self.wounded_ships:
+            if len(group) == 1:
+                # Направление неизвестно: случайный порядок нестрелянных
+                # соседей. Уже стрелянные (промахи) отсекаются проверкой.
+                x, y = group[0]
+                options = [(nx, ny) for nx, ny in self._neighbors(x, y)
+                           if not self.shots[ny][nx]]
+                if options:
+                    self.rng.shuffle(options)
+                    return options[0]
+            else:
+                # Две пробоины — корабль лежит вдоль линии: горизонтально
+                # (общая строка) или вертикально (общий столбец).
+                # Осталось проверить только два конца линии.
+                xs = [c[0] for c in group]
+                ys = [c[1] for c in group]
+                if min(ys) == max(ys):        # горизонтальный
+                    y = ys[0]
+                    candidates = [(min(xs) - 1, y), (max(xs) + 1, y)]
+                else:                          # вертикальный
+                    x = xs[0]
+                    candidates = [(x, min(ys) - 1), (x, max(ys) + 1)]
+                options = [(cx, cy) for cx, cy in candidates
+                           if 0 <= cx < self.size and 0 <= cy < self.size
+                           and not self.shots[cy][cx]]
+                if options:
+                    return self.rng.choice(options)
+        return None
+
     def on_result(self, x: int, y: int, result: dict) -> None:
-        self.shots[y][x] = True  # сюда стреляли, второй раз не пойдём
+        self.shots[y][x] = True
 
         outcome = result["outcome"]
         if outcome == "hit":
-            self.wounded.append((x, y))
+            self._add_wound(x, y)
         elif outcome == "sunk":
+            # Клетки потопленного корабля могли прийти как списки
+            # (по сети JSON отдаёт списки) — приводим к кортежам.
+            sunk_cells = {tuple(c) for c in result["cells"]}
+
+            # Убираем клетки потопленного корабля из раненых групп.
+            self.wounded_ships = [
+                [c for c in group if c not in sunk_cells]
+                for group in self.wounded_ships
+            ]
+            self.wounded_ships = [g for g in self.wounded_ships if g]
+
+            # Ключевой момент: помечаем ВСЁ кольцо вокруг корабля —
+            # восемь направлений, ровно как это делает доска. Раньше
+            # здесь были только четыре соседа, и диагональные клетки
+            # оставались «неизвестными», хотя доска их уже закрыла.
             for cx, cy in result["cells"]:
-                if (cx, cy) in self.wounded:
-                    self.wounded.remove((cx, cy))
                 self.shots[cy][cx] = True
-                # Помечаем соседей как «известно пустые» — не тратим на них ходы
-                for nx, ny in self._neighbors(cx, cy):
+                for nx, ny in self._ring(cx, cy):
                     self.shots[ny][nx] = True
 
+    def _add_wound(self, x: int, y: int) -> None:
+        """Добавляет пробоину: если клетка примыкает к уже раненому
+        кораблю — в его группу, иначе заводит новую группу."""
+        for group in self.wounded_ships:
+            for gx, gy in group:
+                if abs(gx - x) + abs(gy - y) == 1:
+                    group.append((x, y))
+                    return
+        self.wounded_ships.append([(x, y)])
+
     def on_enemy_shot(self, x: int, y: int, result: dict) -> None:
-        pass  # боту не важно, куда стреляют в него
+        pass
 
     def _neighbors(self, x: int, y: int) -> list[tuple[int, int]]:
-        """Соседи по четырём сторонам (для добивания диагонали бесполезны:
-        корабль не может стоять по диагонали от попадания)."""
+        """Четыре соседа по сторонам — для добивания."""
         result = []
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             nx, ny = x + dx, y + dy
             if 0 <= nx < self.size and 0 <= ny < self.size:
                 result.append((nx, ny))
+        return result
+
+    def _ring(self, x: int, y: int) -> list[tuple[int, int]]:
+        """Полное кольцо из восьми соседей — для пометки воды вокруг
+        потопленного корабля. Совпадает с логикой доски."""
+        result = []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < self.size and 0 <= ny < self.size:
+                    result.append((nx, ny))
         return result
 
 
